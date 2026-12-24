@@ -2,108 +2,15 @@
 // The video file is read straight from disk, its frames are decoded and encoded by the
 // browser's hardware video engine (WebCodecs), and each frame is put together on the GPU
 // (WebGL). Nothing is played back, so the export does not run at playback speed.
-const ROOT = new URL('./', import.meta.url).href;
-
-let mp4boxP = null;
-function loadMP4Box() {
-  if (window.MP4Box) return Promise.resolve();
-  return mp4boxP || (mp4boxP = new Promise((res, rej) => {
-    const s = document.createElement('script');
-    s.src = ROOT + 'vendor/mp4box.all.min.js';
-    s.onload = res; s.onerror = () => { mp4boxP = null; rej(Error('the video reader could not load')); };
-    document.head.appendChild(s);
-  }));
-}
-let muxP = null;
-const loadMuxer = () => muxP || (muxP = import(ROOT + 'vendor/mp4-muxer.mjs'));
+import { openMedia, pickDecoder, loadMuxer, copyAudio, nextFree } from './media.js?v=25';
 
 // Yield without timers, so a hidden tab is not slowed to one step per second.
 const tick = () => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); });
-
-// Wait until the decoder or encoder takes the next item, instead of spinning the processor.
-const waitDequeue = (...cs) => new Promise(r => {
-  let done = false; const fin = () => { if (done) return; done = true; cs.forEach(c => c.removeEventListener && c.removeEventListener('dequeue', fin)); r(); };
-  cs.forEach(c => c.addEventListener && c.addEventListener('dequeue', fin));
-  setTimeout(fin, 40);
-});
 
 export function webCodecsAvailable() {
   return typeof VideoDecoder !== 'undefined' && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
 }
 
-/* ---------- read the file ---------- */
-export async function demux(file, onProgress) {
-  await loadMP4Box();
-  const mp4 = MP4Box.createFile();
-  let info = null, err = null;
-  const samples = {};
-  mp4.onError = e => { err = e; };
-  mp4.onReady = i => {
-    info = i;
-    for (const t of i.tracks) {
-      if (t.type === 'video' && t === i.videoTracks[0] || t.type === 'audio' && t === i.audioTracks[0]) {
-        samples[t.id] = [];
-        mp4.setExtractionOptions(t.id, null, { nbSamples: 1e9 });
-      }
-    }
-    mp4.start();
-  };
-  mp4.onSamples = (id, _u, s) => { const a = samples[id]; for (const x of s) a.push({ data: x.data, cts: x.cts, dts: x.dts, dur: x.duration, ts: x.timescale, key: x.is_sync }); };
-  const CH = 8 * 1024 * 1024;
-  for (let off = 0; off < file.size; off += CH) {
-    const buf = await file.slice(off, off + CH).arrayBuffer();
-    buf.fileStart = off;
-    mp4.appendBuffer(buf);
-    if (err) break;
-    onProgress && onProgress(Math.min(1, (off + CH) / file.size));
-  }
-  mp4.flush();
-  if (err || !info) throw Error('this file type cannot be read directly' + (err ? ' (' + err + ')' : ''));
-  const vt = info.videoTracks[0], at = info.audioTracks[0];
-  if (!vt) throw Error('no video track found');
-  return { mp4, info, vt, at, vs: samples[vt.id] || [], as: at ? samples[at.id] || [] : [] };
-}
-
-function codecDescription(mp4, track) {
-  const trak = mp4.getTrackById(track.id);
-  for (const e of trak.mdia.minf.stbl.stsd.entries) {
-    const box = e.avcC || e.hvcC || e.vpcC || e.av1C;
-    if (box) {
-      const s = new DataStream(undefined, 0, DataStream.BIG_ENDIAN);
-      box.write(s);
-      return new Uint8Array(s.buffer, 8);
-    }
-  }
-  return undefined;
-}
-function audioSpecificConfig(mp4, track) {
-  try {
-    const e = mp4.getTrackById(track.id).mdia.minf.stbl.stsd.entries[0];
-    const d = e.esds.esd.descs[0].descs[0];
-    return d && d.data ? new Uint8Array(d.data) : null;
-  } catch (e) { return null; }
-}
-// Clockwise rotation the player applies when showing this track.
-export function trackRotation(track) {
-  const m = track.matrix;
-  if (!m) return 0;
-  const a = m[0] / 65536, b = m[1] / 65536;
-  let deg = Math.round(Math.atan2(b, a) * 180 / Math.PI);
-  deg = ((deg % 360) + 360) % 360;
-  return [0, 90, 180, 270].reduce((p, c) => Math.abs(c - deg) < Math.abs(p - deg) ? c : p, 0);
-}
-
-async function pickDecoder(mp4, vt) {
-  const description = codecDescription(mp4, vt);
-  let codec = vt.codec;
-  if (codec.startsWith('vp08')) codec = 'vp8';
-  const base = { codec, codedWidth: vt.video.width, codedHeight: vt.video.height, description };
-  for (const hw of ['prefer-hardware', 'no-preference']) {
-    const cfg = { ...base, hardwareAcceleration: hw };
-    try { if ((await VideoDecoder.isConfigSupported(cfg)).supported) return cfg; } catch (e) { }
-  }
-  throw Error('this browser cannot decode ' + codec.split('.')[0] + ' video here');
-}
 async function pickEncoder(W, H, fps, bitrate) {
   const codecs = ['avc1.640034', 'avc1.640033', 'avc1.640032', 'avc1.64002a', 'avc1.640028', 'avc1.4d0034', 'avc1.4d0028', 'avc1.42e034', 'avc1.42e028'];
   for (const hw of ['prefer-hardware', 'no-preference']) {
@@ -257,13 +164,8 @@ export async function fastExport(opts) {
   const { file, segs, W, H, onProgress = () => { } } = opts;
   const t0 = performance.now();
   onProgress(0, 'Reading video');
-  const d = await demux(file, f => onProgress(f * 0.04, 'Reading video'));
-  const { mp4, vt, at, vs, as } = d;
-  const rot = trackRotation(vt);
-  const cw = vt.video.width, chh = vt.video.height;
-  const dw = rot % 180 ? chh : cw, dh = rot % 180 ? cw : chh;
-  const ts = vt.timescale;
-  const fps = Math.max(1, Math.min(120, vt.nb_samples / (vt.duration / ts || 1))) || 30;
+  const m = await openMedia(file), { rot, dw, dh, vs, as } = m, at = m.hasAudio;
+  const fps = Math.max(1, Math.min(120, m.fps)) || 30;
 
   // which source frames survive the cuts
   const S = segs.map(x => ({ s: x.s, e: x.e }));
@@ -272,37 +174,42 @@ export async function fastExport(opts) {
   const segOf = t => { for (let i = 0; i < S.length; i++) if (t >= S[i].s - 0.0005 && t < S[i].e) return i; return -1; };
   // group samples into keyframe groups and keep only groups that hold a wanted frame
   const gops = []; let cur = null;
-  vs.forEach((x, i) => { if (x.key || !cur) { cur = { a: i, b: i, need: false }; gops.push(cur); } cur.b = i; if (segOf(x.cts / ts) >= 0) cur.need = true; });
+  vs.forEach((x, i) => { if (x.key || !cur) { cur = { a: i, b: i, need: false }; gops.push(cur); } cur.b = i; if (segOf(x.t) >= 0) cur.need = true; });
   const feed = [];
   for (const g of gops) if (g.need) for (let i = g.a; i <= g.b; i++) feed.push(i);
-  const wanted = vs.reduce((a, x) => a + (segOf(x.cts / ts) >= 0 ? 1 : 0), 0) || 1;
+  const wanted = vs.reduce((a, x) => a + (segOf(x.t) >= 0 ? 1 : 0), 0) || 1;
 
-  const decCfg = await pickDecoder(mp4, vt);
+  const decCfg = await pickDecoder(m);
   const encCfg = await pickEncoder(W, H, Math.round(fps), opts.bitrate);
-  const { Muxer, ArrayBufferTarget } = await loadMuxer();
+  const { Muxer, StreamTarget } = await loadMuxer();
 
   // audio: copy the original when nothing was cut, otherwise re-encode in stereo
-  const fullLen = vt.duration / ts;
-  const uncut = S.length === 1 && S[0].s <= 0.02 && S[0].e >= Math.min(fullLen, (at ? at.duration / at.timescale : fullLen)) - 0.05;
+  const uncut = S.length === 1 && S[0].s <= 0.02 && S[0].e >= m.dur - 0.1;
   let audioMode = 'none', aMux = null, aEnc = null;
-  const dsi = at && at.codec.startsWith('mp4a') ? audioSpecificConfig(mp4, at) : null;
-  if (at && uncut && dsi && as.length) { audioMode = 'copy'; aMux = { codec: 'aac', numberOfChannels: at.audio.channel_count, sampleRate: at.audio.sample_rate }; }
+  const canCopy = m.aac && as.length, copyMux = { codec: 'aac', numberOfChannels: m.ach, sampleRate: m.arate };
+  if (uncut && canCopy) { audioMode = 'copy'; aMux = copyMux; }
   else if (opts.audio && opts.audio.channels && opts.audio.channels.length && typeof AudioEncoder !== 'undefined') {
     const nch = Math.min(2, opts.audio.channels.length);
     aEnc = await pickAudioEncoder(nch, opts.audio.rate);
     if (aEnc) { audioMode = 'encode'; aMux = { codec: aEnc.mux, numberOfChannels: nch, sampleRate: opts.audio.rate }; }
   }
+  if (audioMode === 'none' && canCopy) { audioMode = 'copy'; aMux = copyMux; }
   if (at && audioMode === 'none') throw Error('this browser cannot write the audio here');
 
-  const target = new ArrayBufferTarget();
-  const muxer = new Muxer({ target, fastStart: 'in-memory', firstTimestampBehavior: 'offset', video: { codec: 'avc', width: W, height: H, frameRate: Math.round(fps) }, ...(aMux ? { audio: aMux } : {}) });
+  // finished parts go into Blobs as we go, so long 4K exports do not fill the memory
+  const parts = []; let end = 0;
+  const target = new StreamTarget({ chunked: true, chunkSize: 4 * 1024 * 1024, onData: (data, position) => {
+    if (position === end) { parts.push({ p: position, b: new Blob([data]), n: data.byteLength }); end += data.byteLength; return; }
+    let at0 = position, rest = data.slice();
+    for (const q of parts) { if (!rest.length) break; if (at0 >= q.p && at0 < q.p + q.n) { const k = at0 - q.p, l = Math.min(rest.length, q.n - k); q.b = new Blob([q.b.slice(0, k), rest.subarray(0, l), q.b.slice(k + l)]); rest = rest.subarray(l); at0 += l; } }
+    if (rest.length) { parts.push({ p: at0, b: new Blob([rest]), n: rest.length }); end = Math.max(end, at0 + rest.length); }
+  } });
+  const muxer = new Muxer({ target, fastStart: false, firstTimestampBehavior: 'offset', video: { codec: 'avc', width: W, height: H, frameRate: Math.round(fps) }, ...(aMux ? { audio: aMux } : {}) });
 
   let fail = null;
   // audio first, it is quick
   if (audioMode === 'copy') {
-    const meta = { decoderConfig: { codec: at.codec, numberOfChannels: aMux.numberOfChannels, sampleRate: aMux.sampleRate, description: dsi } };
-    const a0 = as[0].cts;
-    as.forEach((x, i) => muxer.addAudioChunkRaw(x.data, 'key', Math.round((x.cts - a0) / x.ts * 1e6), Math.round(x.dur / x.ts * 1e6), i === 0 ? meta : undefined));
+    await copyAudio(m, muxer, S);
   } else if (audioMode === 'encode') {
     onProgress(0.05, 'Preparing audio');
     const enc = new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: e => fail = fail || e });
@@ -331,7 +238,7 @@ export async function fastExport(opts) {
   let probe = compKind === 'gpu' ? { n: 0, gpu: 0, d2: 0, alt: null } : null;
   const stats = { draw: 0 };
   let done = 0, lastOut = -1, lastKey = -1e12, lastUI = 0;
-  const enc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => fail = fail || e });
+  const enc = new VideoEncoder({ output: (c, i) => { const u = new Uint8Array(c.byteLength); c.copyTo(u); muxer.addVideoChunkRaw(u, c.type, c.timestamp, c.duration || frameDur, i); }, error: e => fail = fail || e });
   enc.configure(encCfg);
   const frameDur = Math.round(1e6 / fps);
   const dec = new VideoDecoder({
@@ -365,12 +272,13 @@ export async function fastExport(opts) {
     error: e => fail = fail || e
   });
   dec.configure(decCfg);
+  const rd = m.reader();
   for (const i of feed) {
     if (fail) break;
     if (opts.signal && opts.signal.cancel) throw Error('export cancelled');
     const x = vs[i];
-    dec.decode(new EncodedVideoChunk({ type: x.key ? 'key' : 'delta', timestamp: Math.round(x.cts / ts * 1e6), duration: Math.round(x.dur / ts * 1e6), data: x.data }));
-    while (!fail && (dec.decodeQueueSize > 4 || enc.encodeQueueSize > 4)) await waitDequeue(dec, enc);
+    dec.decode(new EncodedVideoChunk({ type: x.key ? 'key' : 'delta', timestamp: Math.round(x.t * 1e6), duration: Math.round(x.d * 1e6), data: await rd(x) }));
+    while (!fail && (dec.decodeQueueSize > 4 || enc.encodeQueueSize > 4)) await nextFree(dec, enc);
   }
   if (!fail) await dec.flush();
   dec.close();
@@ -380,6 +288,5 @@ export async function fastExport(opts) {
   if (!done) throw Error('no frames were exported');
   onProgress(0.99, 'Saving file');
   muxer.finalize();
-  try { mp4.stop && mp4.stop(); } catch (e) { }
-  return { blob: new Blob([target.buffer], { type: 'video/mp4' }), secs: (performance.now() - t0) / 1000, frames: done, audio: audioMode, rot, total, drawMs: Math.round(stats.draw), comp: compKind, hw: encCfg.hardwareAcceleration, codec: encCfg.codec };
+  return { blob: new Blob(parts.map(q => q.b), { type: 'video/mp4' }), secs: (performance.now() - t0) / 1000, frames: done, audio: audioMode, rot, total, drawMs: Math.round(stats.draw), comp: compKind, hw: encCfg.hardwareAcceleration, codec: encCfg.codec };
 }
