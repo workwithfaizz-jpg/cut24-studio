@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#000000"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Cut24 Studio — Editor v2.4.1</title>
+<title>Cut24 Studio — Editor v2.4.3</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Libre+Baskerville:ital@1&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="fonts.css">
 <script src="config.js"></script>
@@ -294,7 +294,7 @@ button.pri{background:linear-gradient(180deg,#fff,#e9e9ee);color:#000;box-shadow
 .gbtn svg{width:18px;height:18px}.lbox small{display:block;margin-top:16px;color:var(--m);font-size:12px;line-height:1.5}
 .acct{width:34px;height:34px;border-radius:50%;padding:0;justify-content:center;font-weight:700;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2)}
 
-.empty span{color:var(--m);font-size:13px}
+.empty{line-height:1.6;padding:0 24px;text-align:center}.empty span{color:var(--m);font-size:13px;display:block}
 .bigimp{display:inline-block;margin-top:18px;background:#fff;color:#000;font-weight:700;border-radius:999px;padding:12px 26px;cursor:pointer;font-size:14px}
 .bigimp:hover{opacity:.9}
 body.gal.vert .cside button{font-size:0;gap:0;padding:8px 10px}
@@ -354,7 +354,7 @@ details.opt summary::-webkit-details-marker{display:none}
   <div class="seg" id="punc"><button data-p="keep">Show punctuation</button><button data-p="none">Hide all</button></div>
   <button class="full" id="fixG">Fix capitals and full stops</button>
   <div class="row2"><button class="full" id="qAdd">Add “quotes”</button><button class="full" id="qRem">Remove quotes</button></div>
-  <div class="card">Hide all removes commas, full stops and quotes from the screen without deleting them. Quotes go on the selected caption, or on every caption if none is selected. Full grammar correction comes with the Claude connection.</div>
+  <div class="card">Hide all removes commas, full stops and quotes from the screen without deleting them. Quotes go on the selected caption, or on every caption if none is selected.</div>
   <h3 class="gap">Headline on top</h3>
   <label class="lbl" style="justify-content:flex-start;gap:8px;cursor:pointer"><input type="checkbox" id="hOn"> Show headline</label>
   <div class="row2"><input id="hL1" placeholder="First line"><input type="color" id="hC1" value="#ffffff" style="width:44px;flex:none"></div>
@@ -837,7 +837,7 @@ const modelCache={
   if(key.startsWith(MODELS)&&/decoder_model_merged_quantized\.onnx$/.test(key)){
    const head=await fetch(key+'.part0',{method:'HEAD'}).catch(()=>null);if(!head||!head.ok)return undefined;
    const parts=[];let got=0;
-   for(let i=0;i<20;i++){const r=await fetch(key+'.part'+i);if(!r.ok)break;const tot=+r.headers.get('content-length')||18e6,rd=r.body.getReader(),bufs=[];
+   for(let i=0;i<3;i++){const r=await fetch(key+'.part'+i);if(!r.ok)throw Error('network: caption file missing');const tot=+r.headers.get('content-length')||18e6,rd=r.body.getReader(),bufs=[];
     for(;;){const {done,value}=await rd.read();if(done)break;bufs.push(value);got+=value.length;partProg&&partProg(key,got,Math.max(got,(i+1)*tot))}
     parts.push(new Blob(bufs))}
    if(!parts.length)return undefined;const blob=new Blob(parts);
@@ -865,26 +865,39 @@ async function loadASR(kind,onP){
  const remote=async()=>{const id='onnx-community/whisper-'+kind+'_timestamped';env.allowLocalModels=false;env.allowRemoteModels=true;env.remoteHost=await pickHost(id);return T.pipeline('automatic-speech-recognition',id,opt)};
  let p;if(kind==='base'){try{p=await local()}catch(e){console.warn('local model failed, trying online',e);p=await remote()}}else p=await remote();
  partProg=null;return ASR[kind]=p}
+/* captions run in a background worker; the page itself is the backup */
+let CW=null,cwBad=false,cwId=0;const cwJobs=new Map();
+function cwCall(msg,onP){
+ if(!CW){CW=new Worker(SITE+'captions-worker.js',{type:'module'});
+  CW.onmessage=e=>{const d=e.data,j=cwJobs.get(d.id);if(!j)return;if(d.progress!=null){j.onP&&j.onP({all:[d.progress,1]});return}cwJobs.delete(d.id);d.error?j.rej(Error(d.error)):j.res(d.result)};
+  CW.onerror=e=>{e.preventDefault&&e.preventDefault();cwBad=true;CW=null;cwJobs.forEach(j=>j.rej(Error('__worker')));cwJobs.clear()}}
+ return new Promise((res,rej)=>{const id=++cwId;cwJobs.set(id,{res,rej,onP});CW.postMessage({...msg,id})})}
+async function getASR(kind,onP){
+ if(!cwBad&&typeof Worker!=='undefined'){try{await cwCall({type:'load',kind},onP);return(pcm,opts)=>cwCall({type:'run',kind,pcm:pcm.slice(),opts})}catch(e){if(!cwBad)throw e;console.warn('worker unavailable, using the page')}}
+ return loadASR(kind,onP)}
 // cut the audio into pieces of about 27 s at the quietest moment, so progress can be shown
 function pieces16(x){const R=16000,L=27*R,out=[];let a=0;
  while(x.length-a>L+5*R){let best=a+L,bv=1e9;for(let c=a+L-4*R;c<a+L+3*R;c+=R/20){let s=0;for(let j=c;j<c+R/20;j++)s+=x[j]*x[j];if(s<bv){bv=s;best=c}}out.push([a,best]);a=best}
  out.push([a,x.length]);return out}
 let capBusy=false;
 async function makeCaptions(auto){
- if(capBusy||!srcPCM)return;capBusy=true;$('tr').disabled=true;const stt=$('trStat'),say=(t,pc)=>{const m=pc==null?t:t+' '+Math.round(pc)+'%';log(m);stt.hidden=false;stt.textContent=m;capProgress(pc,t)};
+ if(capBusy||!srcPCM)return;capBusy=true;const myFile=file;$('tr').disabled=true;const stt=$('trStat'),say=(t,pc)=>{const m=pc==null?t:t+' '+Math.round(pc)+'%';log(m);stt.hidden=false;stt.textContent=m;capProgress(pc,t)};
  try{
   const sel=$('mdl').value,want=sel==='auto'?(DEV.strong?'small':'base'):sel;
   say('Generating captions...',0);
   const onP=seen=>{let l=0,t=0;for(const k in seen){l+=seen[k][0];t+=seen[k][1]}if(t)say('Generating captions...',Math.min(30,30*l/t))};
-  let asr;try{asr=await loadASR(want,onP)}catch(e){if(want!=='base'){console.warn(e);asr=await loadASR('base',onP)}else throw e}
+  let asr;try{asr=await getASR(want,onP)}catch(e){if(want!=='base'){console.warn(e);asr=await getASR('base',onP)}else throw e}
   const lg=$('lang').value,pcm=to16k(srcPCM,srcRate),ps=pieces16(pcm),all=[];
   for(let i=0;i<ps.length;i++){say('Generating captions...',30+70*i/ps.length);
-   const [a,b]=ps[i],off=a/16000,out=await asr(pcm.subarray(a,b),{return_timestamps:'word',chunk_length_s:30,stride_length_s:0,...(lg?{language:lg,task:'transcribe'}:{})});
+   if(file!==myFile)throw Error('__switched');const [a,b]=ps[i],off=a/16000,out=await asr(pcm.subarray(a,b),{return_timestamps:'word',chunk_length_s:30,stride_length_s:0,...(lg?{language:lg,task:'transcribe'}:{})});
    (out.chunks||[]).forEach(x=>{if(x.timestamp&&x.timestamp[0]!=null){const t=x.text.trim();if(t)all.push({t,s:off+x.timestamp[0],e:off+(x.timestamp[1]??x.timestamp[0]+0.3)})}})}
+  if(file!==myFile)throw Error('__switched');
   words=all;if(!words.length)throw Error('no speech was found in this video');
   snap();group();refresh();say(words.length+' words captioned. Pick a style.');capProgress(100,'done');
   if(typeof onCaptionsReady==='function')onCaptionsReady();
- }catch(err){console.error(err);const m=String(err&&err.message||err);
+ }catch(err){
+  if(file!==myFile){capBusy=false;$('tr').disabled=false;if(srcPCM)makeCaptions(true);return}
+  console.error(err);const m=String(err&&err.message||err);
   const t='Captions failed: '+(/memory|allocation|Aborted|OOM/i.test(m)?'this device ran out of memory. Try a shorter clip.':/fetch|network|Failed to load|NetworkError|import/i.test(m)?'check your internet and try again.':m);
   log(t);stt.hidden=false;stt.textContent=t;stt.insertAdjacentHTML('beforeend','<div class="ecode">Error code: '+m.replace(/[<>&]/g,'').slice(0,220)+'</div>');capProgress(null,'fail')}
  capBusy=false;$('tr').disabled=false}
@@ -1079,7 +1092,7 @@ function openTab(pg){
  if(isMob()){
   if(pg==='props'){const pr=$('props');if(pr.classList.contains('open')){openSheet(null)}else openSheet('props');return}
   const pn=document.querySelector('.panel');if(curTab===pg&&pn.classList.contains('open')){openSheet(null);return}
-  curTab=pg;document.querySelectorAll('.pg').forEach(p=>p.classList.toggle('on',p.id==='pg-'+pg));openSheet('panel');return}
+  curTab=pg;document.querySelectorAll('.pg').forEach(p=>p.classList.toggle('on',p.id==='pg-'+pg));pn.scrollTop=0;openSheet('panel');return}
  if(pg==='props')return;curTab=pg;document.body.classList.toggle('gal',pg==='style');document.querySelectorAll('.rail button').forEach(x=>x.classList.toggle('on',x.dataset.pg===pg));document.querySelectorAll('.pg').forEach(p=>p.classList.toggle('on',p.id==='pg-'+pg))}
 document.querySelectorAll('.rail button').forEach(b=>b.onclick=()=>openTab(b.dataset.pg));
 
